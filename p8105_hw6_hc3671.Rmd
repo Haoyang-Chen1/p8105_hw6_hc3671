@@ -7,15 +7,299 @@ output: github_document
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(forcats)
+library(ggplot2)
+library(modelr)
 
 ```
 
 ## Problem 1
+
 ```{r}
 homi = read.csv("homicide-data.csv")
+# preprocessing
 homi  = 
   homi |> 
-  
+  mutate(
+    city_state = str_c(city, state, sep = ", "), 
+    solved = ifelse(disposition %in% c("Closed without arrest", "Closed by arrest"), 1, 0)
+  ) |> 
+  filter(
+    !(city_state %in% c("Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL"))
+  ) |> 
+  filter(victim_race %in% c("Black", "White")) |> 
+  filter(!is.na(victim_age)) |> 
+  mutate(
+    solved = as.factor(solved),
+    victim_age = as.numeric(victim_age),
+    victim_race = as.factor(victim_race),
+    victim_sex = as.factor(victim_sex)
+  ) |> 
+  filter(victim_sex != "Unknown") # this makes more sense
+
 
 ```
 
+For the city of Baltimore, MD, use the glm function to fit a logistic regression with resolved vs unresolved as the outcome and victim age, sex and race as predictors. Save the output of glm as an R object; apply the broom::tidy to this object; and obtain the estimate and confidence interval of the adjusted odds ratio for solving homicides comparing male victims to female victims keeping all other variables fixed.
+
+```{r}
+homi_Baltimore =
+  homi |> 
+  filter(city_state == "Baltimore, MD")
+fit1 = glm(solved ~ victim_age + victim_sex + victim_race,
+           data = homi_Baltimore,
+           family = binomial)
+result_Baltimore = 
+  fit1 |> 
+  broom::tidy(conf.int = TRUE, exponentiate = TRUE) |> 
+  filter(term == "victim_sexMale") |>
+  select(term, estimate, conf.low, conf.high)
+
+```
+
+Now run glm for each of the cities in your dataset, and extract the adjusted odds ratio (and CI) for solving homicides comparing male victims to female victims. Do this within a “tidy” pipeline, making use of purrr::map, list columns, and unnest as necessary to create a dataframe with estimated ORs and CIs for each city.
+
+```{r}
+result_each_city = 
+  homi |> 
+  nest(data = -city_state) |> 
+  mutate(
+    regression = map(data, \(df) glm(solved ~ victim_age + victim_sex + victim_race,
+           data = df,
+           family = binomial)),
+    result = map(regression, \(df) broom::tidy(df, conf.int = TRUE, exponentiate = TRUE))
+  ) |> 
+  select(city_state, result) |>
+  unnest(result) |> 
+  filter(term == "victim_sexMale") |> 
+  select(city_state, term, estimate, conf.low, conf.high)
+  
+```
+
+Create a plot that shows the estimated ORs and CIs for each city. Organize cities according to estimated OR, and comment on the plot.
+
+```{r}
+
+each_city_plot =
+  result_each_city |>
+  mutate(city_state = fct_reorder(city_state, estimate)) |>
+  ggplot(aes(x = estimate, y = city_state)) +
+  geom_point() +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0) +
+  labs(x = "estimated ORs", y = "City", title = "estimated OR and 95% CI for each city")
+
+each_city_plot
+```
+
+From the plot:\
+OR differs among different cities, like some are above 1, some are around 1, and others are less than one.\
+Around 1/3 of all the cities' CI include odds ratio 1, that means those cities do not have a strong evidence that the rate for solving homicides comparing male victims to female victims have a difference.\
+Some cities has a very long CI, means that the estimations are not that precise, maybe because the sample sizes are too small.\
+For most of the cities, the rate of solving male victims' homicides is less than women.
+
+## Problem 2
+
+```{r}
+library(p8105.datasets)
+library(tidyverse)
+set.seed(123)
+
+data("weather_df")
+
+boot_sample = function(df) {
+  sample_frac(df, replace = TRUE)
+}
+beta_ratio = function(df, b1 = "tmin", b2 = "prcp"){
+  df =
+    df |>
+    filter(term %in% c(b1, b2)) |>
+    mutate(
+      b1 = df |> filter(term == b1) |> pull(estimate),
+      b2 = df |> filter(term == b2) |> pull(estimate),
+    ) 
+  as.numeric(df$b1[1] / df$b2[1])
+}
+  
+  
+bootstrap_est = 
+  tibble(number = 1:5000) |> 
+  mutate(
+    sample = map(number, \(i) boot_sample(df = weather_df))
+  ) |>
+  mutate(
+    models = map(sample, \(df) lm(tmax ~ tmin + prcp, data = df)),
+    glance = map(models, broom::glance),
+    tidy = map(models, broom::tidy)
+    ) |> 
+  select(-sample, -models) |> 
+  mutate(
+    r2 = map_dbl(glance, "r.squared"),
+    beta_ratio = map(tidy, beta_ratio)
+  ) |> 
+  unnest(beta_ratio) |> 
+  select(number, r2, beta_ratio)
+
+r2_plot =
+  bootstrap_est |> 
+  ggplot(aes(x = r2)) +
+  geom_density()
+beta_ratio_plot =
+  bootstrap_est |> 
+  ggplot(aes(x = beta_ratio)) +
+  geom_density()
+r2_plot
+beta_ratio_plot
+
+bootstrap_est_quantile = 
+  bootstrap_est |>
+  summarise(
+    r2_low  = quantile(r2, 0.025),
+    r2_high = quantile(r2, 0.975),
+    br_low  = quantile(beta_ratio, 0.025),
+    br_high = quantile(beta_ratio, 0.975)
+  )
+bootstrap_est_quantile
+
+```
+
+From the plots:\
+R\^2 has a comparable symmetric distribution (a little bit left skewed) and it is not that good in the right part of the distribution. But over all, it looks like a normal distribution.\
+beta_ratio has a very left skewed distribution with a very sharp peak. It is not a normal distribution obviously.
+
+# Problem 3
+
+Data cleaning
+
+```{r}
+birthweight = read_csv("https://p8105.com/data/birthweight.csv")
+data("birthweight")
+
+bw_df =
+  birthweight |>
+  janitor::clean_names() |>
+  mutate(
+    babysex = factor(babysex, labels = c("male", "female")),
+    malform = factor(malform, labels = c("absent", "present")),
+    frace   = factor(frace),
+    mrace   = factor(mrace)
+  ) |>
+  drop_na()
+
+# check balance of the data
+bw_df |>
+  select("parity", "pnumlbw", "pnumsga") |> 
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "value"
+  ) |> 
+  group_by(variable) |> 
+  summarise(
+    zero_prcp = sum(value == 0) / n()
+  )
+
+bw_df = 
+  bw_df |> 
+  select(-c("parity", "pnumlbw", "pnumsga"))
+
+# check distribution
+
+bw_df |> 
+  select(where(is.numeric)) |> 
+  pivot_longer(everything(),
+               names_to = "variable",
+               values_to = "value") |> 
+  ggplot(aes(x = value)) +
+  geom_histogram() +
+  facet_wrap(~ variable, scales = "free") +
+  theme_bw()
+
+# check correlation
+library(corrr)
+
+cor_df = bw_df |> 
+  select(where(is.numeric)) |> 
+  cor(use = "pairwise.complete.obs") |> 
+  as.data.frame() |> 
+  rownames_to_column("var1") |> 
+  pivot_longer(-var1, names_to = "var2", values_to = "cor") |> 
+  ggplot(aes(x = var1, y = var2, fill = cor)) +
+  geom_tile() +
+  scale_fill_gradient2(
+    low = "blue", high = "red", mid = "white",
+    midpoint = 0, limits = c(-1, 1)
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+```
+
+Fit my model:
+
+```{r}
+
+
+model1 = lm(
+  bwt ~ blength + bhead + gaweeks + delwt + babysex +
+        mheight + mrace + wtgain + smoken,
+  data = bw_df
+)
+summary(model1)
+
+# residual plot
+
+bw_df |> 
+  add_predictions(model1) |> 
+  add_residuals(model1) |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(yintercept = 0, color = "red")
+
+```
+
+To propose a regression model for birth weight, I first removed predictors that showed extreme imbalance (for example, variables with nearly all zeros like parity). Next, guided by domain knowledge, I initially selected variables that are commonly associated with birth weight, such as gestational age, baby’s head circumference at birth (centimeters), and baby’s length at birth (centimeters). I then examined a correlation heatmap for continuous predictors and included those showing meaningful associations with birth weight. Categorical variables such as infant sex and parental race were also incorporated given their clinical relevance.
+
+The plot of model residuals against fitted values shows that the points basically has a randomly distribution and centered around 0. However, the spread of residuals increases with fitted values is not equal with bigger variation on the right.
+
+Based on this initial model, I examined the regression summary and removed predictors that were not statistically significant, resulting in a final model including blength, bhead, gaweeks, delwt, babysex, mheight, mrace, wtgain, and smoken.
+
+Comparison:
+
+```{r}
+set.seed(234)
+
+cv_df =
+  crossv_mc(bw_df, n = 100) |>
+  mutate(
+    train = map(train, as_tibble),
+    test  = map(test,  as_tibble)
+  )
+
+cv_df = 
+  cv_df |> 
+  mutate(
+    model1 = map(train, \(df) lm(bwt ~ blength + bhead + gaweeks + delwt +                        babysex + mheight + mrace + wtgain + smoken, data = df)),
+    model2 = map(train, \(df) lm(bwt ~ blength + gaweeks, data = df)),
+    
+    model3 = map(train, \(df) lm(bwt ~ bhead * blength * babysex, data = df))) |>
+  
+  mutate(
+    rmse_model1 = map2_dbl(model1, test, \(mod, df) rmse(model = mod, data = df)),
+    rmse_model2 = map2_dbl(model2, test, \(mod, df) rmse(model = mod, data = df)),
+    rmse_model3 = map2_dbl(model3, test, \(mod, df) rmse(model = mod, data = df)))
+
+cv_df |> 
+  select(starts_with("rmse")) |> 
+  pivot_longer(
+    everything(),
+    names_to = "model", 
+    values_to = "rmse",
+    names_prefix = "rmse_") |> 
+  mutate(model = fct_inorder(model)) |> 
+  ggplot(aes(x = model, y = rmse)) + geom_violin()
+
+```
+
+From the violin comparison plot, the model I fitted first has smaller rmse than the other two model.
